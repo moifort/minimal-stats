@@ -12,7 +12,9 @@ NOTES = <<~TEXT.strip
 
   Sandbox and network: Stats sends and receives nothing itself. The per-app network list comes from /usr/bin/nettop, which the app runs every 10 seconds; nettop inherits the sandbox and reads the system's network statistics through a socket, which the sandbox only allows with com.apple.security.network.client. That is the only reason for this entitlement.
 
-  No account, no login, no data collected.
+  No VPN: Stats only reads the system's own statistics (CPU, memory, disk, network speed, and which apps used the network) to display them in real time. It does not create, configure or route through any VPN or network tunnel and does not use NetworkExtension.
+
+  No account, no login, no data collected, nothing shared with third parties.
 TEXT
 
 app = ASC.get("/v1/apps?filter[bundleId]=#{ASC::BUNDLE_ID}")["data"].first or abort("No Stats app")

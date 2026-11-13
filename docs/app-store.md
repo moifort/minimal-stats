@@ -139,7 +139,13 @@ Store build itself: the widgets (`StatusBarView` drawn in a dark
 English and in French (`-AppleLanguages "(fr)"`).
 
 Minimal Stats 1.12.3 (build 108) was submitted for review on 2026-11-11,
-released automatically once approved.
+released automatically once approved. On 2026-11-13 an automated analysis
+rejected it under 2.1.0 (App Completeness), believing the app has VPN
+functionality: most likely the `utun` and `ipsec` interface prefixes that
+`SystemStats` skips, next to `network.client` and `nettop`. The reply
+confirmed there is no VPN (Stats only reads the system's statistics to show
+them), the same text went into the review notes (`review.rb`), and the
+version was resubmitted the same day.
 
 ### Left to do, in order
 
