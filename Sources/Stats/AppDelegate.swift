@@ -15,6 +15,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let processSampler = ProcessSampler()
     private var simulatorNameCache: [pid_t: String] = [:]
     private var isSamplingProcesses = false
+    private var isReadingDisk = false
+    private var lastAccessibilitySummary: String?
 
     private var autoUpdater: AutoUpdater?
     private var updateInfo: AutoUpdater.UpdateInfo?
@@ -28,8 +30,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusBarModel.memoryTotal = stats.memoryTotal
         // Seed the delta-based CPU/network metrics with an initial reading
-        stats.refresh()
+        stats.refresh(includeDisk: false)
         applyStats()
+        refreshDiskIfDue()
 
         let view = ClickThroughHostingView(rootView: StatusBarView(model: statusBarModel))
         let barWidth = view.fittingSize.width
@@ -45,7 +48,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.frame.size = view.frame.size
             // VoiceOver reads the button, not the charts drawn inside it
             button.setAccessibilityLabel(String(localized: "Stats"))
-            button.setAccessibilityValue(statusBarModel.accessibilitySummary)
+            let summary = statusBarModel.accessibilitySummary
+            lastAccessibilitySummary = summary
+            button.setAccessibilityValue(summary)
         }
 
         if Distribution.registersLoginItemAtFirstLaunch {
@@ -60,16 +65,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             userInfo: nil,
             repeats: true
         )
+        statsTimer.tolerance = 0.2
         RunLoop.main.add(statsTimer, forMode: .common)
         timer = statsTimer
 
         // Per-process network and disk bytes are sampled continuously so the popover
         // can show who used them over the whole window, not just since opening.
-        networkProcessSampler.onUpdate = { [weak self] usage in
-            self?.statusBarModel.networkProcesses = usage
+        // Ranked lists are only computed and pushed while the popover is open.
+        networkProcessSampler.onSample = { [weak self] in
+            guard let self, self.panel != nil else { return }
+            self.statusBarModel.networkProcesses = self.networkProcessSampler.ranked
         }
-        diskProcessSampler.onUpdate = { [weak self] usage in
-            self?.statusBarModel.diskProcesses = usage
+        diskProcessSampler.onSample = { [weak self] in
+            guard let self, self.panel != nil else { return }
+            self.statusBarModel.diskProcesses = self.diskProcessSampler.ranked
         }
         let netTimer = Timer(
             timeInterval: NetworkProcessSampler.sampleInterval,
@@ -163,7 +172,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(check)
         }
         if Distribution.hasUninstaller {
-            let uninstall = NSMenuItem(title: String(localized: "Uninstall\u{2026}"), action: #selector(uninstallFromMenu), keyEquivalent: "")
+            let uninstall = NSMenuItem(title: String(localized: "Uninstall\u{2026}"), action: #selector(performUninstall), keyEquivalent: "")
             uninstall.target = self
             menu.addItem(uninstall)
         }
@@ -177,10 +186,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.menu = nil
     }
 
-    @objc private func uninstallFromMenu() {
-        performUninstall()
-    }
-
     /// Checks now rather than at the next daily check, and says so when there
     /// is nothing new.
     @objc private func checkForUpdatesFromMenu() {
@@ -190,7 +195,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case .available(let info):
                 self.showUpdatePanel(info: info)
             case .upToDate:
-                let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+                let version = AppIdentity.shortVersion()
                 self.showAlert(
                     String(localized: "Stats Is Up to Date"),
                     String(localized: "Version \(version) is the latest version."),
@@ -212,8 +217,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.informativeText = message
         alert.alertStyle = style
         alert.addButton(withTitle: "OK")
+        // An LSUIElement app is not active: without this the alert can open behind other windows
         NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
+    }
+
+    private func confirm(_ title: String, message: String, action: String) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: action)
+        alert.addButton(withTitle: String(localized: "Cancel"))
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertFirstButtonReturn
     }
 
     /// The App Store build opens at login only once the user asks (guideline 2.4.5).
@@ -226,13 +243,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 try service.register()
             }
         } catch {
-            let alert = NSAlert()
-            alert.messageText = String(localized: "Open at Login Failed")
-            alert.informativeText = error.localizedDescription
-            alert.alertStyle = .warning
-            alert.addButton(withTitle: "OK")
-            NSApp.activate(ignoringOtherApps: true)
-            alert.runModal()
+            showAlert(String(localized: "Open at Login Failed"), error.localizedDescription, style: .warning)
         }
     }
 
@@ -244,6 +255,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        statusBarModel.networkProcesses = networkProcessSampler.ranked
+        if Distribution.measuresProcesses {
+            statusBarModel.diskProcesses = diskProcessSampler.ranked
+        }
         refreshProcesses()
 
         let contentView = PopoverView(
@@ -331,29 +346,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func confirmQuitProcess(pid: pid_t, name: String) {
-        let alert = NSAlert()
-        alert.messageText = String(localized: "Quit \(name)?")
-        alert.informativeText = String(localized: "Unsaved changes in this process may be lost.")
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: String(localized: "Quit"))
-        alert.addButton(withTitle: String(localized: "Cancel"))
-
-        NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard confirm(
+            String(localized: "Quit \(name)?"),
+            message: String(localized: "Unsaved changes in this process may be lost."),
+            action: String(localized: "Quit")
+        ) else { return }
         ProcessSampler.terminate(pid: pid)
     }
 
-    private func performUninstall() {
-        let alert = NSAlert()
-        alert.messageText = String(localized: "Uninstall Stats?")
-        alert.informativeText = String(localized: "This will remove the login item and move the app to the Trash.")
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: String(localized: "Uninstall"))
-        alert.addButton(withTitle: String(localized: "Cancel"))
-
-        // An LSUIElement app is not active: without this the alert can open behind other windows
-        NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+    @objc private func performUninstall() {
+        guard confirm(
+            String(localized: "Uninstall Stats?"),
+            message: String(localized: "This will remove the login item and move the app to the Trash."),
+            action: String(localized: "Uninstall")
+        ) else { return }
 
         let wasLoginItem = SMAppService.mainApp.status == .enabled
         try? SMAppService.mainApp.unregister()
@@ -371,19 +377,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if wasLoginItem {
                     try? SMAppService.mainApp.register()
                 }
-                self?.showUninstallFailure(error)
+                self?.showAlert(
+                    String(localized: "Uninstall Failed"),
+                    String(localized: "Stats could not be moved to the Trash: \(error.localizedDescription)"),
+                    style: .warning
+                )
             }
         }
-    }
-
-    private func showUninstallFailure(_ error: Error) {
-        let alert = NSAlert()
-        alert.messageText = String(localized: "Uninstall Failed")
-        alert.informativeText = String(localized: "Stats could not be moved to the Trash: \(error.localizedDescription)")
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "OK")
-        NSApp.activate(ignoringOtherApps: true)
-        alert.runModal()
     }
 
     // MARK: – Auto Update Panel
@@ -428,8 +428,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: – Refresh
 
     @objc private func tick() {
-        stats.refresh()
+        stats.refresh(includeDisk: false)
         applyStats()
+        refreshDiskIfDue()
 
         // The process list is only needed while the popover is visible
         if panel != nil {
@@ -444,7 +445,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusBarModel.diskFree = stats.diskFree
         statusBarModel.diskTotal = stats.diskTotal
         statusBarModel.memoryUsed = stats.memoryUsed
-        statusItem?.button?.setAccessibilityValue(statusBarModel.accessibilitySummary)
+        updateAccessibilitySummary()
+    }
+
+    private func updateAccessibilitySummary() {
+        let summary = statusBarModel.accessibilitySummary
+        if summary != lastAccessibilitySummary {
+            lastAccessibilitySummary = summary
+            statusItem?.button?.setAccessibilityValue(summary)
+        }
+    }
+
+    /// Reads volume capacity off the main thread (~8 ms) at `SystemStats.diskRefreshInterval`.
+    private func refreshDiskIfDue() {
+        guard !isReadingDisk, stats.isDiskDue() else { return }
+        isReadingDisk = true
+        Task { [weak self] in
+            let space = await Task.detached(priority: .utility) {
+                SystemStats.readDiskSpace()
+            }.value
+            guard let self else { return }
+            self.isReadingDisk = false
+            if let space {
+                self.stats.applyDiskSpace(free: space.free, total: space.total)
+                self.statusBarModel.diskFree = space.free
+                self.statusBarModel.diskTotal = space.total
+                self.updateAccessibilitySummary()
+            }
+        }
     }
 
     private func refreshProcesses() {
@@ -474,7 +502,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Device names of running simulators, looked up once per launchd_sim pid.
     /// The lookup reads files and process arguments, so it happens off the main thread.
     private func simulatorNames(in processes: [ProcessUsage]) async -> [pid_t: String] {
-        let simulators = Set(processes.filter { $0.name == ProcessGroup.simulatorRootName }.map(\.pid))
+        var simulators: Set<pid_t> = []
+        for process in processes where process.name == ProcessGroup.simulatorRootName {
+            simulators.insert(process.pid)
+        }
+        if simulators.isEmpty && simulatorNameCache.isEmpty { return [:] }
         let unknown = simulators.filter { simulatorNameCache[$0] == nil }
         if !unknown.isEmpty {
             let found = await Task.detached(priority: .utility) {

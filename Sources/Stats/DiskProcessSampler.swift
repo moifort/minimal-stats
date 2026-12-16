@@ -11,43 +11,50 @@ final class DiskProcessSampler {
     nonisolated static let window = NetworkProcessSampler.window
     nonisolated static let sampleInterval = NetworkProcessSampler.sampleInterval
 
-    private var counters = ByteCounterWindow(duration: window)
-    private var isSampling = false
-    /// Executable names by process identity, so paths are only resolved once
-    private var names: [String: String] = [:]
+    private let sampler = SlidingByteSampler(window: window)
 
-    /// Called on the main actor after each sample, with the processes that read
-    /// or wrote in the window (bytesIn read, bytesOut written).
-    var onUpdate: (([ProcessBytes]) -> Void)?
+    /// Called on the main actor after each sample.
+    var onSample: (() -> Void)? {
+        get { sampler.onSample }
+        set { sampler.onSample = newValue }
+    }
+
+    var ranked: [ProcessBytes] { sampler.ranked }
 
     func refresh() {
-        guard !isSampling else { return }
-        isSampling = true
-        let known = names
-
-        Task { [weak self] in
-            let reading = await Task.detached(priority: .utility) {
-                Self.read(knownNames: known)
-            }.value
-            guard let self else { return }
-            self.isSampling = false
-            self.names = Dictionary(reading.values.map { ($0.identity, $0.name) }, uniquingKeysWith: { first, _ in first })
-            self.counters.record(reading, at: Date())
-            self.onUpdate?(self.counters.ranked)
+        sampler.refresh { known in
+            Self.read { pid, identity in
+                guard let cached = known[pid], cached.identity == identity else { return nil }
+                return cached.name
+            }
         }
     }
 
     /// Counters of every process the kernel lets us read.
     nonisolated static func read(knownNames: [String: String]) -> [pid_t: ByteCounterWindow.Counters] {
-        var result: [pid_t: ByteCounterWindow.Counters] = [:]
-        for pid in allPIDs() {
-            guard let usage = diskUsage(pid: pid) else { continue }
-            // pid and start time together name one process for its whole life
-            let identity = "\(pid)@\(usage.startTime)"
-            let name = knownNames[identity] ?? executableName(pid: pid) ?? shortName(pid: pid) ?? "\(pid)"
-            result[pid] = .init(name: name, identity: identity, bytesIn: usage.read, bytesOut: usage.written)
+        read { _, identity in knownNames[identity] }
+    }
+
+    private nonisolated static func read(cachedName: (pid_t, String) -> String?) -> [pid_t: ByteCounterWindow.Counters] {
+        let count = proc_listallpids(nil, 0)
+        guard count > 0 else { return [:] }
+        // Room for processes started between the two calls
+        let capacity = Int(count) + 64
+        return withUnsafeTemporaryAllocation(of: pid_t.self, capacity: capacity) { pids in
+            let filled = proc_listallpids(pids.baseAddress, Int32(capacity * MemoryLayout<pid_t>.stride))
+            guard filled > 0 else { return [:] }
+            var result: [pid_t: ByteCounterWindow.Counters] = [:]
+            result.reserveCapacity(Int(filled))
+            for i in 0..<Int(filled) {
+                let pid = pids[i]
+                guard pid > 0, let usage = diskUsage(pid: pid) else { continue }
+                // pid and start time together name one process for its whole life
+                let identity = "\(pid)@\(usage.startTime)"
+                let name = cachedName(pid, identity) ?? executableName(pid: pid) ?? shortName(pid: pid) ?? "\(pid)"
+                result[pid] = .init(name: name, identity: identity, bytesIn: usage.read, bytesOut: usage.written)
+            }
+            return result
         }
-        return result
     }
 
     /// Bytes read from and written to disk since the process started; nil for
@@ -63,19 +70,11 @@ final class DiskProcessSampler {
         return (info.ri_diskio_bytesread, info.ri_diskio_byteswritten, info.ri_proc_start_abstime)
     }
 
-    private nonisolated static func allPIDs() -> [pid_t] {
-        let count = proc_listallpids(nil, 0)
-        guard count > 0 else { return [] }
-        // Room for processes started between the two calls
-        var pids = [pid_t](repeating: 0, count: Int(count) + 64)
-        let filled = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
-        guard filled > 0 else { return [] }
-        return pids.prefix(Int(filled)).filter { $0 > 0 }
-    }
-
     private nonisolated static func shortName(pid: pid_t) -> String? {
-        var buffer = [CChar](repeating: 0, count: 2 * Int(MAXCOMLEN) + 1)
-        guard proc_name(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
-        return String(cString: buffer)
+        withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 2 * Int(MAXCOMLEN) + 1) { buffer in
+            let length = Int(proc_name(pid, buffer.baseAddress, UInt32(buffer.count)))
+            guard length > 0 else { return nil }
+            return String(decoding: buffer[..<length], as: UTF8.self)
+        }
     }
 }

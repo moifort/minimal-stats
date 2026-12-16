@@ -30,13 +30,11 @@ final class SystemStats {
 
     /// Rolling CPU usage history (last 5 minutes at 2-second intervals = 150 samples)
     private(set) var cpuHistory: [Double] = []
-    private let maxHistoryCount = ChartMetrics.sampleCount
 
     /// Disk space in bytes. "Free" includes purgeable space, matching Finder.
     private(set) var diskFree: Int64 = 0
     private(set) var diskTotal: Int64 = 0
-    /// Reading the volume capacity costs ~8 ms on the main thread, and free
-    /// space hardly moves within half a minute.
+    /// Reading the volume capacity costs ~8 ms, and free space hardly moves within half a minute.
     static let diskRefreshInterval: TimeInterval = 30
     private var lastDiskRead: Date?
 
@@ -53,24 +51,37 @@ final class SystemStats {
     private var prevNetTime: Date?
     private(set) var netInHistory: [Double] = []   // bytes/sec
     private(set) var netOutHistory: [Double] = []  // bytes/sec
+    /// Reusable sysctl buffer so `readNetwork()` makes a single syscall per tick.
+    private var networkBuffer = [UInt8](repeating: 0, count: 32_768)
 
     // MARK: – Public
 
-    func refresh() {
-        let now = Date()
-        if Self.isDue(lastRead: lastDiskRead, now: now, interval: Self.diskRefreshInterval) {
-            readDisk()
-            lastDiskRead = now
+    /// Refreshes the fast in-memory metrics (memory, network, CPU). Disk volume
+    /// capacity is read asynchronously via `isDiskDue(at:)` + `readDiskSpace()`
+    /// so it never stalls the main thread.
+    func refresh(includeDisk: Bool = true) {
+        if includeDisk {
+            let now = Date()
+            if isDiskDue(at: now), let space = Self.readDiskSpace() {
+                applyDiskSpace(free: space.free, total: space.total, at: now)
+            }
         }
         readMemory()
         readNetwork()
         // The first reading only seeds the deltas and yields no sample
         if let cpu = readCPU() {
-            cpuHistory.append(cpu)
-            if cpuHistory.count > maxHistoryCount {
-                cpuHistory.removeFirst(cpuHistory.count - maxHistoryCount)
-            }
+            Self.appendSample(cpu, to: &cpuHistory)
         }
+    }
+
+    func isDiskDue(at now: Date = Date()) -> Bool {
+        Self.isDue(lastRead: lastDiskRead, now: now, interval: Self.diskRefreshInterval)
+    }
+
+    func applyDiskSpace(free: Int64, total: Int64, at date: Date = Date()) {
+        diskFree = free
+        diskTotal = total
+        lastDiskRead = date
     }
 
     static func isDue(lastRead: Date?, now: Date, interval: TimeInterval) -> Bool {
@@ -80,39 +91,73 @@ final class SystemStats {
         return elapsed >= interval || elapsed < 0
     }
 
+    private static func appendSample(_ value: Double, to history: inout [Double]) {
+        history.append(value)
+        if history.count > ChartMetrics.sampleCount {
+            history.removeFirst(history.count - ChartMetrics.sampleCount)
+        }
+    }
+
     // MARK: – Network
 
     private func readNetwork() {
         var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0]
-        var len: Int = 0
-        guard sysctl(&mib, UInt32(mib.count), nil, &len, nil, 0) == 0, len > 0 else { return }
-
-        let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: len)
-        defer { buf.deallocate() }
-        guard sysctl(&mib, UInt32(mib.count), buf, &len, nil, 0) == 0 else { return }
+        var len = networkBuffer.count
+        var rc = networkBuffer.withUnsafeMutableBytes { raw in
+            sysctl(&mib, UInt32(mib.count), raw.baseAddress, &len, nil, 0)
+        }
+        if rc != 0 && errno == ENOMEM {
+            var needed = 0
+            guard sysctl(&mib, UInt32(mib.count), nil, &needed, nil, 0) == 0, needed > 0 else { return }
+            networkBuffer = [UInt8](repeating: 0, count: needed + 4096)
+            len = networkBuffer.count
+            rc = networkBuffer.withUnsafeMutableBytes { raw in
+                sysctl(&mib, UInt32(mib.count), raw.baseAddress, &len, nil, 0)
+            }
+        }
+        guard rc == 0, len > 0 else { return }
 
         var current: [String: InterfaceBytes] = [:]
-        var ptr = buf
-        let end = buf.advanced(by: len)
+        current.reserveCapacity(16)
+        let hdrSize = MemoryLayout<if_msghdr>.size
+        let hdr2Size = MemoryLayout<if_msghdr2>.size
+        let sdlSize = MemoryLayout<sockaddr_dl>.size
+        let sdlDataOffset = MemoryLayout<sockaddr_dl>.offset(of: \.sdl_data)!
 
-        while ptr < end {
-            let msg = ptr.withMemoryRebound(to: if_msghdr.self, capacity: 1) { $0.pointee }
-            // A zero length would loop forever on the same message
-            guard msg.ifm_msglen > 0 else { break }
-            if msg.ifm_type == RTM_IFINFO2 {
-                // An interface whose name cannot be read is kept, keyed by its index
-                let name = Self.interfaceName(index: msg.ifm_index) ?? "#\(msg.ifm_index)"
-                guard !ignoredInterfacePrefixes.contains(where: { name.hasPrefix($0) }) else {
-                    ptr = ptr.advanced(by: Int(msg.ifm_msglen))
-                    continue
+        networkBuffer.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var offset = 0
+            while offset + hdrSize <= len {
+                let msg = base.loadUnaligned(fromByteOffset: offset, as: if_msghdr.self)
+                let msgLen = Int(msg.ifm_msglen)
+                // A zero length would loop forever on the same message
+                guard msgLen > 0, offset + msgLen <= len else { break }
+                if msg.ifm_type == RTM_IFINFO2, msgLen >= hdr2Size {
+                    // Read the interface name straight from the trailing sockaddr_dl
+                    // instead of calling if_indextoname (which invokes getifaddrs per interface).
+                    var name: String?
+                    let sdlOffset = offset + hdr2Size
+                    if sdlOffset + sdlSize <= offset + msgLen {
+                        let sdl = base.loadUnaligned(fromByteOffset: sdlOffset, as: sockaddr_dl.self)
+                        let nameLen = Int(sdl.sdl_nlen)
+                        if sdl.sdl_family == UInt8(AF_LINK), nameLen > 0,
+                           sdlOffset + sdlDataOffset + nameLen <= offset + msgLen {
+                            let bytes = UnsafeRawBufferPointer(start: base.advanced(by: sdlOffset + sdlDataOffset), count: nameLen)
+                            name = String(decoding: bytes, as: UTF8.self)
+                        }
+                    }
+                    // An interface whose name cannot be read is kept, keyed by its index
+                    let finalName = name ?? "#\(msg.ifm_index)"
+                    if !ignoredInterfacePrefixes.contains(where: { finalName.hasPrefix($0) }) {
+                        let ifm2 = base.loadUnaligned(fromByteOffset: offset, as: if_msghdr2.self)
+                        current[finalName] = InterfaceBytes(
+                            inBytes: UInt64(ifm2.ifm_data.ifi_ibytes),
+                            outBytes: UInt64(ifm2.ifm_data.ifi_obytes)
+                        )
+                    }
                 }
-                let ifm2 = ptr.withMemoryRebound(to: if_msghdr2.self, capacity: 1) { $0.pointee }
-                current[name] = InterfaceBytes(
-                    inBytes: UInt64(ifm2.ifm_data.ifi_ibytes),
-                    outBytes: UInt64(ifm2.ifm_data.ifi_obytes)
-                )
+                offset += msgLen
             }
-            ptr = ptr.advanced(by: Int(msg.ifm_msglen))
         }
 
         let now = Date()
@@ -120,14 +165,8 @@ final class SystemStats {
             let dt = now.timeIntervalSince(prevTime)
             if dt > 0 {
                 let delta = Self.networkDelta(current: current, previous: prev)
-                netInHistory.append(Double(delta.inBytes) / dt)
-                netOutHistory.append(Double(delta.outBytes) / dt)
-                if netInHistory.count > maxHistoryCount {
-                    netInHistory.removeFirst(netInHistory.count - maxHistoryCount)
-                }
-                if netOutHistory.count > maxHistoryCount {
-                    netOutHistory.removeFirst(netOutHistory.count - maxHistoryCount)
-                }
+                Self.appendSample(Double(delta.inBytes) / dt, to: &netInHistory)
+                Self.appendSample(Double(delta.outBytes) / dt, to: &netOutHistory)
             }
         }
         prevNetBytes = current
@@ -148,21 +187,14 @@ final class SystemStats {
         return InterfaceBytes(inBytes: inBytes, outBytes: outBytes)
     }
 
-    private static func interfaceName(index: UInt16) -> String? {
-        var name = [CChar](repeating: 0, count: Int(IF_NAMESIZE))
-        guard if_indextoname(UInt32(index), &name) != nil else { return nil }
-        return String(cString: name)
-    }
-
     // MARK: – Disk
 
-    private func readDisk() {
+    nonisolated static func readDiskSpace() -> (free: Int64, total: Int64)? {
         let keys: Set<URLResourceKey> = [.volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey]
         guard let values = try? URL(fileURLWithPath: "/").resourceValues(forKeys: keys),
               let total = values.volumeTotalCapacity,
-              let free = values.volumeAvailableCapacityForImportantUsage else { return }
-        diskTotal = Int64(total)
-        diskFree = free
+              let free = values.volumeAvailableCapacityForImportantUsage else { return nil }
+        return (free: free, total: Int64(total))
     }
 
     // MARK: – Memory

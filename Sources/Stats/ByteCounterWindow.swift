@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// Bytes a process moved in two directions over a period: received and sent for
 /// the network, read and written for the disk.
@@ -17,7 +18,7 @@ struct ProcessBytes: Identifiable, Equatable {
 /// while the popover is open, for the window to really cover its duration.
 struct ByteCounterWindow {
 
-    struct Counters: Equatable {
+    struct Counters: Equatable, Sendable {
         /// Display name
         let name: String
         /// Never varies for a given process and changes when its pid is reused
@@ -46,7 +47,7 @@ struct ByteCounterWindow {
 
     /// Processes that moved bytes in the window, largest total first
     var ranked: [ProcessBytes] {
-        Self.ranked(samples.map(\.deltas))
+        Self.ranked(samples.lazy.map(\.deltas))
     }
 
     /// Bytes per pid since the previous reading. A counter can go down (nettop's
@@ -57,21 +58,22 @@ struct ByteCounterWindow {
         var deltas: [pid_t: Counters] = [:]
         for (pid, now) in current {
             let base = previous[pid].flatMap { $0.identity == now.identity ? $0 : nil }
-            let delta = Counters(
-                name: now.name,
-                identity: now.identity,
-                bytesIn: now.bytesIn - min(base?.bytesIn ?? 0, now.bytesIn),
-                bytesOut: now.bytesOut - min(base?.bytesOut ?? 0, now.bytesOut)
-            )
-            if delta.bytesIn > 0 || delta.bytesOut > 0 {
-                deltas[pid] = delta
+            let deltaIn = now.bytesIn - min(base?.bytesIn ?? 0, now.bytesIn)
+            let deltaOut = now.bytesOut - min(base?.bytesOut ?? 0, now.bytesOut)
+            if deltaIn > 0 || deltaOut > 0 {
+                deltas[pid] = Counters(
+                    name: now.name,
+                    identity: now.identity,
+                    bytesIn: deltaIn,
+                    bytesOut: deltaOut
+                )
             }
         }
         return deltas
     }
 
     /// Sums per-pid bytes over the samples; largest total first, then by name and pid.
-    static func ranked(_ samples: [[pid_t: Counters]]) -> [ProcessBytes] {
+    static func ranked<S: Sequence>(_ samples: S) -> [ProcessBytes] where S.Element == [pid_t: Counters] {
         var totals: [pid_t: ProcessBytes] = [:]
         for deltas in samples {
             for (pid, delta) in deltas {
@@ -91,5 +93,65 @@ struct ByteCounterWindow {
                     ? $0.totalBytes > $1.totalBytes
                     : ProcessGroup.isOrdered($0.name, $0.pid, before: $1.name, $1.pid)
             }
+    }
+}
+
+/// Shared async sampling lifecycle and per-pid name cache used by both
+/// `NetworkProcessSampler` and `DiskProcessSampler`.
+@MainActor
+final class SlidingByteSampler {
+
+    struct CachedName: Sendable {
+        let identity: String
+        let name: String
+    }
+
+    private var counters: ByteCounterWindow
+    private var cachedNames: [pid_t: CachedName] = [:]
+    private var isSampling = false
+
+    /// Called on the main actor after each successful sample. Callers that only
+    /// need ranked data while UI is visible can read `ranked` on demand.
+    var onSample: (() -> Void)?
+
+    var ranked: [ProcessBytes] { counters.ranked }
+
+    init(window: TimeInterval) {
+        self.counters = ByteCounterWindow(duration: window)
+    }
+
+    func refresh(using read: @escaping @Sendable ([pid_t: CachedName]) -> [pid_t: ByteCounterWindow.Counters]?) {
+        guard !isSampling else { return }
+        isSampling = true
+        let known = cachedNames
+
+        Task { [weak self] in
+            let reading = await Task.detached(priority: .utility) {
+                read(known)
+            }.value
+            guard let self else { return }
+            self.isSampling = false
+            guard let reading else { return }
+            var updatedNames: [pid_t: CachedName] = [:]
+            updatedNames.reserveCapacity(reading.count)
+            for (pid, entry) in reading {
+                updatedNames[pid] = CachedName(identity: entry.identity, name: entry.name)
+            }
+            self.cachedNames = updatedNames
+            self.counters.record(reading, at: Date())
+            self.onSample?()
+        }
+    }
+}
+
+/// The full name of a process's executable, or nil when its path cannot be read
+/// (nettop and proc_name truncate names to 15 characters).
+func executableName(pid: pid_t) -> String? {
+    withUnsafeTemporaryAllocation(of: UInt8.self, capacity: Int(MAXPATHLEN)) { buffer in
+        let length = Int(proc_pidpath(pid, buffer.baseAddress, UInt32(buffer.count)))
+        guard length > 0 else { return nil }
+        let path = buffer[..<length]
+        let start = path.lastIndex(of: UInt8(ascii: "/")).map { $0 + 1 } ?? 0
+        return String(decoding: path[start..<length], as: UTF8.self)
     }
 }

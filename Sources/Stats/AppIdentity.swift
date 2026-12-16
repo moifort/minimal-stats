@@ -23,6 +23,11 @@ enum AppIdentity {
     /// The running copy's: the test host has none of its own.
     static var current: String { Bundle.main.bundleIdentifier ?? bundleIdentifier }
 
+    /// Short marketing version from `Info.plist`.
+    static func shortVersion(fallback: String = "?") -> String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? fallback
+    }
+
     /// The `Logger` subsystem, so `log stream --predicate 'subsystem == "com.polyforms.stats"'`
     /// finds every message of the app.
     static let logSubsystem = bundleIdentifier

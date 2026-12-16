@@ -209,7 +209,7 @@ final class AutoUpdater {
     }
 
     private static var currentVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
+        AppIdentity.shortVersion(fallback: "0.0.0")
     }
 
     /// Published releases with a zip asset. A missing or null body reads as empty.

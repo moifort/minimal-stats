@@ -50,6 +50,16 @@ final class ProcessGroupTests: XCTestCase {
         XCTAssertEqual(groups.map(\.rootPID), [9])
     }
 
+    func testParentCycleGroupsSafelyWithoutInfiniteLoop() {
+        let groups = ProcessGroup.make(from: [
+            process(10, parent: 20, "a", cpu: 1),
+            process(20, parent: 10, "b", cpu: 2),
+        ])
+        XCTAssertEqual(groups.count, 1)
+        XCTAssertEqual(groups[0].members.count, 2)
+        XCTAssertEqual(groups[0].cpuPercent ?? -1, 3, accuracy: 0.001)
+    }
+
     // MARK: - Stable order
 
     private let idleGroups: [ProcessUsage] = [

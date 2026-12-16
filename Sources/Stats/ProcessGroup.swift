@@ -21,33 +21,74 @@ struct ProcessGroup: Identifiable {
     /// Groups processes under their ancestor whose parent is launchd (or that has no
     /// known parent). `names` overrides a root's displayed name, e.g. for simulators.
     static func make(from processes: [ProcessUsage], names: [pid_t: String] = [:]) -> [ProcessGroup] {
-        let byPID = Dictionary(processes.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
-        func root(of process: ProcessUsage) -> ProcessUsage { ancestors(of: process, in: byPID).last ?? process }
-
-        var members: [pid_t: [ProcessUsage]] = [:]
-        var roots: [pid_t: ProcessUsage] = [:]
-        for process in processes {
-            let top = root(of: process)
-            roots[top.pid] = top
-            members[top.pid, default: []].append(process)
+        var byPID: [pid_t: ProcessUsage] = [:]
+        byPID.reserveCapacity(processes.count)
+        for process in processes where byPID[process.pid] == nil {
+            byPID[process.pid] = process
         }
 
-        let groups = members.map { rootPID, members in
-            let root = roots[rootPID]!
-            let measured = members.compactMap(\.cpuPercent)
+        // Memoized root lookup: walks each chain once in O(N) total with no per-process allocations.
+        var rootCache: [pid_t: pid_t] = [:]
+        rootCache.reserveCapacity(processes.count)
+        var chain: [pid_t] = []
+
+        func rootPID(of process: ProcessUsage) -> pid_t {
+            if let cached = rootCache[process.pid] { return cached }
+            chain.removeAll(keepingCapacity: true)
+            var current = process
+            while true {
+                if let cached = rootCache[current.pid] {
+                    for pid in chain { rootCache[pid] = cached }
+                    return cached
+                }
+                chain.append(current.pid)
+                let parentPID = current.parentPID
+                guard parentPID > 1,
+                      let parent = byPID[parentPID],
+                      !chain.contains(parent.pid)
+                else {
+                    let top = current.pid
+                    for pid in chain { rootCache[pid] = top }
+                    return top
+                }
+                current = parent
+            }
+        }
+
+        var membersByRoot: [pid_t: [ProcessUsage]] = [:]
+        membersByRoot.reserveCapacity(processes.count / 2 + 1)
+        for process in processes {
+            membersByRoot[rootPID(of: process), default: []].append(process)
+        }
+
+        var groups: [ProcessGroup] = []
+        groups.reserveCapacity(membersByRoot.count)
+        for (rootPID, members) in membersByRoot {
+            let root = byPID[rootPID]!
+            var cpuSum = 0.0
+            var hasCPU = false
+            var memoryBytes: UInt64 = 0
+            for member in members {
+                if let cpu = member.cpuPercent {
+                    cpuSum += cpu
+                    hasCPU = true
+                }
+                memoryBytes += member.memoryBytes
+            }
+            let sortedMembers = members.count > 1 ? members.sorted {
+                let a = $0.cpuPercent ?? -1, b = $1.cpuPercent ?? -1
+                return a != b ? a > b : isOrdered($0.name, $0.pid, before: $1.name, $1.pid)
+            } : members
             let isSimulator = root.name == simulatorRootName
-            return ProcessGroup(
+            groups.append(ProcessGroup(
                 rootPID: rootPID,
                 name: names[rootPID] ?? (isSimulator ? "Simulator" : root.name),
-                cpuPercent: measured.isEmpty ? nil : min(measured.reduce(0, +), 100),
-                memoryBytes: members.reduce(0) { $0 + $1.memoryBytes },
-                members: members.sorted {
-                    let a = $0.cpuPercent ?? -1, b = $1.cpuPercent ?? -1
-                    return a != b ? a > b : isOrdered($0.name, $0.pid, before: $1.name, $1.pid)
-                },
+                cpuPercent: hasCPU ? min(cpuSum, 100) : nil,
+                memoryBytes: memoryBytes,
+                members: sortedMembers,
                 // SIGTERM on launchd_sim would leave the simulator in a broken state
                 canQuit: Distribution.canQuitProcesses && root.isOwnedByUser && !isSimulator
-            )
+            ))
         }
         // Dictionary order changes from one sample to the next
         return groups.sorted { isOrdered($0.name, $0.rootPID, before: $1.name, $1.rootPID) }
@@ -80,19 +121,7 @@ struct ProcessGroup: Identifiable {
 
     static let simulatorRootName = "launchd_sim"
 
-    /// The process itself, then its parent, and so on up to the child of launchd
-    /// (or the last ancestor that is still in the list).
-    private static func ancestors(of process: ProcessUsage, in byPID: [pid_t: ProcessUsage]) -> [ProcessUsage] {
-        var chain = [process]
-        var visited: Set<pid_t> = [process.pid]
-        while let current = chain.last,
-              current.parentPID > 1,
-              let parent = byPID[current.parentPID],
-              visited.insert(parent.pid).inserted {
-            chain.append(parent)
-        }
-        return chain
-    }
+    private static let deviceFolderPattern = try! NSRegularExpression(pattern: #"^.*?/Devices/[0-9A-F-]+/"#)
 
     /// "iPhone 17 Pro" for a launchd_sim pid, read from the device folder in its arguments.
     static func simulatorName(pid: pid_t) -> String? {
@@ -112,7 +141,9 @@ struct ProcessGroup: Identifiable {
     /// precedes it) do not matter.
     static func simulatorDeviceFolder(arguments: [String]) -> String? {
         for argument in arguments {
-            if let range = argument.range(of: #"^.*?/Devices/[0-9A-F-]+/"#, options: .regularExpression) {
+            let fullRange = NSRange(argument.startIndex..<argument.endIndex, in: argument)
+            if let match = deviceFolderPattern.firstMatch(in: argument, range: fullRange),
+               let range = Range(match.range, in: argument) {
                 return String(argument[range])
             }
         }
@@ -164,11 +195,13 @@ struct GroupTraffic: Identifiable, Equatable {
     /// own row, which cannot be quit since nothing says who owns it now.
     static func make(from usage: [ProcessBytes], groups: [ProcessGroup]) -> [GroupTraffic] {
         var groupOf: [pid_t: ProcessGroup] = [:]
+        groupOf.reserveCapacity(groups.reduce(0) { $0 + $1.members.count })
         for group in groups {
             for member in group.members { groupOf[member.pid] = group }
         }
 
         var totals: [pid_t: GroupTraffic] = [:]
+        totals.reserveCapacity(usage.count)
         for process in usage {
             let group = groupOf[process.pid]
             let key = group?.rootPID ?? process.pid

@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct PopoverView: View {
-    @ObservedObject var model: StatusBarModel
+    var model: StatusBarModel
     var updateAvailable: AutoUpdater.Release?
     var onUpdate: (() -> Void)?
     var onOpenActivityMonitor: (() -> Void)?
@@ -21,7 +21,7 @@ struct PopoverView: View {
                 Divider().padding(.vertical, 8)
             }
             actionsSection
-            Text("v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?")")
+            Text("v\(AppIdentity.shortVersion())")
                 .font(.system(size: 10))
                 .foregroundStyle(.tertiary)
                 .frame(maxWidth: .infinity, alignment: .trailing)
@@ -65,7 +65,7 @@ struct PopoverView: View {
 // MARK: - System Stats Section
 
 private struct SystemStatsSection: View {
-    @ObservedObject var model: StatusBarModel
+    var model: StatusBarModel
 
     var body: some View {
         VStack(spacing: 2) {
@@ -112,7 +112,7 @@ private struct StatRow<Value: View>: View {
 // MARK: - Top Processes Section
 
 private struct TopProcessesSection: View {
-    @ObservedObject var model: StatusBarModel
+    @Bindable var model: StatusBarModel
     var onQuitProcess: ((pid_t, String) -> Void)?
 
     private struct Row {
@@ -128,6 +128,7 @@ private struct TopProcessesSection: View {
     private static let quitHitOutset: CGFloat = 3
 
     var body: some View {
+        let rows = self.rows
         VStack(spacing: 2) {
             ProcessTabs(selection: $model.processSort, tabs: ProcessSort.available)
             // As wide as the dividers: the four French tabs need 263 points.
@@ -316,8 +317,11 @@ enum Format {
         String(localized: "read \(bytes(bytesRead)), written \(bytes(bytesWritten))")
     }
 
+    private static let frenchUnits = ["o", "Ko", "Mo", "Go", "To"]
+    private static let englishUnits = ["B", "KB", "MB", "GB", "TB"]
+
     private static func scaled(_ value: Double, base: Double, decimals: Int?) -> String {
-        let units = french ? ["o", "Ko", "Mo", "Go", "To"] : ["B", "KB", "MB", "GB", "TB"]
+        let units = french ? frenchUnits : englishUnits
         var scaled = max(value, 0)
         var unit = 0
         while scaled >= base, unit < units.count - 1 {

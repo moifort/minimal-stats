@@ -1,26 +1,26 @@
 import AppKit
 import SwiftUI
-import Charts
-import Combine
+import Observation
 
 // MARK: – Status Bar Model
 
 /// Live metrics shared by the menu bar widgets and the popover.
-final class StatusBarModel: ObservableObject {
-    @Published var cpuHistory: [Double] = []
-    @Published var netInHistory: [Double] = []   // bytes/sec
-    @Published var netOutHistory: [Double] = []  // bytes/sec
-    @Published var diskFree: Int64 = 0
-    @Published var diskTotal: Int64 = 0
-    @Published var memoryUsed: UInt64 = 0
-    @Published var memoryTotal: UInt64 = 0
+@Observable
+final class StatusBarModel {
+    var cpuHistory: [Double] = []
+    var netInHistory: [Double] = []   // bytes/sec
+    var netOutHistory: [Double] = []  // bytes/sec
+    var diskFree: Int64 = 0
+    var diskTotal: Int64 = 0
+    var memoryUsed: UInt64 = 0
+    var memoryTotal: UInt64 = 0
     /// Only refreshed while the popover is open
-    @Published var processGroups: [ProcessGroup] = []
-    /// Sampled all the time, like the per-process disk figures
-    @Published var networkProcesses: [ProcessBytes] = []
-    @Published var diskProcesses: [ProcessBytes] = []
+    var processGroups: [ProcessGroup] = []
+    /// Sampled all the time, published when the popover is open
+    var networkProcesses: [ProcessBytes] = []
+    var diskProcesses: [ProcessBytes] = []
     /// Kept here rather than in view state so the chosen tab survives reopening the popover
-    @Published var processSort: ProcessSort = ProcessSort.available[0]
+    var processSort: ProcessSort = ProcessSort.available[0]
 
     var diskUsedFraction: Double {
         diskTotal > 0 ? Double(diskTotal - diskFree) / Double(diskTotal) : 0
@@ -73,7 +73,7 @@ enum ProcessSort: String, CaseIterable {
 // MARK: – Combined Status Bar View
 
 struct StatusBarView: View {
-    @ObservedObject var model: StatusBarModel
+    var model: StatusBarModel
 
     var body: some View {
         HStack(spacing: 10) {
@@ -92,37 +92,53 @@ struct SparklineChart: View {
     var history: [Double]
     var maxValue: Double = 100
     var height: CGFloat = 18
-
-    private var dataPoints: [(index: Int, value: Double)] {
-        // Right-align the newest sample at the end of the x domain
-        let offset = ChartMetrics.sampleCount - history.count
-        return history.enumerated().map { (index: $0.offset + offset, value: $0.element) }
-    }
+    var flipped: Bool = false
 
     var body: some View {
-        Chart(dataPoints, id: \.index) { point in
-            AreaMark(
-                x: .value("Time", point.index),
-                y: .value("Value", point.value)
-            )
-            .foregroundStyle(Color.primary)
-            .interpolationMethod(.catmullRom)
+        Canvas { context, size in
+            let count = history.count
+            guard count > 0, maxValue > 0 else { return }
 
-            LineMark(
-                x: .value("Time", point.index),
-                y: .value("Value", point.value)
-            )
-            .lineStyle(StrokeStyle(lineWidth: 0.5))
-            .foregroundStyle(Color.primary)
-            .interpolationMethod(.catmullRom)
-        }
-        .chartXAxis(.hidden)
-        .chartYAxis(.hidden)
-        .chartYScale(domain: 0...maxValue)
-        .chartXScale(domain: 0...(ChartMetrics.sampleCount - 1))
-        .chartLegend(.hidden)
-        .chartPlotStyle { plotArea in
-            plotArea.background(.clear)
+            // Right-align the newest sample at the end of the x domain.
+            // At 150 samples across 35 pt (~0.23 pt/step), straight segments match
+            // smoothed curves at sub-pixel precision while avoiding cubic curve flattening.
+            let offset = ChartMetrics.sampleCount - count
+            let stepX = size.width / CGFloat(ChartMetrics.sampleCount - 1)
+            let invMax = 1.0 / maxValue
+            let h = size.height
+            let baseY: CGFloat = flipped ? 0 : h
+
+            @inline(__always)
+            func point(at index: Int) -> CGPoint {
+                let x = CGFloat(offset + index) * stepX
+                let norm = min(max(history[index] * invMax, 0), 1)
+                let y = flipped ? CGFloat(norm) * h : h - CGFloat(norm) * h
+                return CGPoint(x: x, y: y)
+            }
+
+            if count == 1 {
+                let pt = point(at: 0)
+                var line = Path()
+                line.move(to: CGPoint(x: pt.x, y: baseY))
+                line.addLine(to: pt)
+                context.stroke(line, with: .style(.primary), lineWidth: 0.5)
+                return
+            }
+
+            var line = Path()
+            let first = point(at: 0)
+            line.move(to: first)
+            for i in 1..<count {
+                line.addLine(to: point(at: i))
+            }
+
+            var area = line
+            area.addLine(to: CGPoint(x: CGFloat(offset + count - 1) * stepX, y: baseY))
+            area.addLine(to: CGPoint(x: first.x, y: baseY))
+            area.closeSubpath()
+
+            context.fill(area, with: .style(.primary))
+            context.stroke(line, with: .style(.primary), lineWidth: 0.5)
         }
         .frame(width: 35, height: height)
     }
@@ -137,11 +153,10 @@ struct NetworkChartView: View {
     var body: some View {
         let scaled = Self.scaled(inHistory: inHistory, outHistory: outHistory)
         VStack(spacing: 0) {
-            // Upload — grows from bottom of top half (flipped)
-            SparklineChart(history: scaled.outHistory, maxValue: scaled.maxValue, height: 9)
-                .scaleEffect(y: -1)
+            // Upload — grows downward from the top edge
+            SparklineChart(history: scaled.outHistory, maxValue: scaled.maxValue, height: 9, flipped: true)
 
-            // Download — grows from top of bottom half (normal)
+            // Download — grows upward from the bottom edge
             SparklineChart(history: scaled.inHistory, maxValue: scaled.maxValue, height: 9)
         }
     }
@@ -162,13 +177,32 @@ struct DiskPieChartView: View {
     var usedFraction: Double
 
     var body: some View {
-        Chart {
-            SectorMark(angle: .value("Used", usedFraction), innerRadius: .ratio(0))
-                .foregroundStyle(Color.primary)
-            SectorMark(angle: .value("Free", 1 - usedFraction), innerRadius: .ratio(0))
-                .foregroundStyle(Color.primary.opacity(0.2))
+        Canvas { context, size in
+            let rect = CGRect(origin: .zero, size: size)
+            context.fill(Path(ellipseIn: rect), with: .style(.primary.opacity(0.2)))
+
+            let clamped = min(max(usedFraction, 0), 1)
+            guard clamped > 0 else { return }
+            if clamped >= 1 {
+                context.fill(Path(ellipseIn: rect), with: .style(.primary))
+                return
+            }
+
+            let center = CGPoint(x: size.width / 2, y: size.height / 2)
+            let radius = min(size.width, size.height) / 2
+            var wedge = Path()
+            wedge.move(to: center)
+            // In SwiftUI's top-down coordinates, clockwise: false sweeps visually clockwise from 12 o'clock.
+            wedge.addArc(
+                center: center,
+                radius: radius,
+                startAngle: .degrees(-90),
+                endAngle: .degrees(-90 + 360 * clamped),
+                clockwise: false
+            )
+            wedge.closeSubpath()
+            context.fill(wedge, with: .style(.primary))
         }
-        .chartLegend(.hidden)
         .frame(width: 18, height: 18)
     }
 }

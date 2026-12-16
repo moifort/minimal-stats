@@ -67,13 +67,14 @@ final class ProcessSampler {
 
     nonisolated static func parse(_ output: String, ownPID: pid_t) -> [pid_t: Snapshot] {
         var result: [pid_t: Snapshot] = [:]
+        result.reserveCapacity(256)
         for line in output.split(separator: "\n") {
             // comm may contain spaces ("Claude Helper (Renderer)"), so it takes the remainder
             let fields = line.split(separator: " ", maxSplits: 5, omittingEmptySubsequences: true)
             guard fields.count == 6,
                   let pid = pid_t(fields[0]),
                   let parentPID = pid_t(fields[1]),
-                  let cpuSeconds = cpuSeconds(String(fields[2])),
+                  let cpuSeconds = cpuSeconds(fields[2]),
                   let rssKB = UInt64(fields[3]),
                   let uid = uid_t(fields[4]),
                   pid != ownPID
@@ -87,7 +88,7 @@ final class ProcessSampler {
     }
 
     /// Parses ps's cputime column: `[days-][hours:]minutes:seconds.centiseconds`.
-    nonisolated static func cpuSeconds(_ text: String) -> Double? {
+    nonisolated static func cpuSeconds<S: StringProtocol>(_ text: S) -> Double? {
         var rest = Substring(text)
         var days = 0.0
         if let dash = rest.firstIndex(of: "-") {

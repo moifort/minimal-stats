@@ -37,4 +37,17 @@ final class SystemStatsTests: XCTestCase {
         XCTAssertTrue(SystemStats.isDue(lastRead: start, now: start.addingTimeInterval(30), interval: 30))
         XCTAssertTrue(SystemStats.isDue(lastRead: start, now: start.addingTimeInterval(-60), interval: 30))
     }
+
+    func testLiveRefreshPopulatesMetrics() {
+        let stats = SystemStats()
+        stats.refresh()
+        XCTAssertGreaterThan(stats.memoryTotal, 0)
+        XCTAssertGreaterThan(stats.memoryUsed, 0)
+        XCTAssertGreaterThan(stats.diskTotal, 0)
+        XCTAssertGreaterThan(stats.diskFree, 0)
+        XCTAssertTrue(stats.cpuHistory.isEmpty, "first reading only seeds deltas")
+        stats.refresh(includeDisk: false)
+        XCTAssertEqual(stats.netInHistory.count, 1)
+        XCTAssertEqual(stats.netOutHistory.count, 1)
+    }
 }

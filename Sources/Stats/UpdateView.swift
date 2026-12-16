@@ -5,12 +5,26 @@ struct UpdateView: View {
     let changelog: String
     var onInstall: (() -> Void)?
     var onLater: (() -> Void)?
+    private let blocks: [ChangelogBlock]
+
+    init(
+        version: String,
+        changelog: String,
+        onInstall: (() -> Void)? = nil,
+        onLater: (() -> Void)? = nil
+    ) {
+        self.version = version
+        self.changelog = changelog
+        self.onInstall = onInstall
+        self.onLater = onLater
+        self.blocks = ChangelogBlock.parse(changelog)
+    }
 
     var body: some View {
         VStack(spacing: 16) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 6) {
-                    ForEach(Array(ChangelogBlock.parse(changelog).enumerated()), id: \.offset) { index, block in
+                    ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
                         blockView(block, isFirst: index == 0)
                     }
                 }
@@ -98,8 +112,7 @@ enum ChangelogBlock: Equatable {
             openItem = nil
         }
 
-        for rawLine in markdown.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n", omittingEmptySubsequences: false) {
-            let line = String(rawLine)
+        for line in markdown.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             let leadingSpaces = line.prefix { $0 == " " || $0 == "\t" }.reduce(0) { $0 + ($1 == "\t" ? 4 : 1) }
 

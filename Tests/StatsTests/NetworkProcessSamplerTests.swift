@@ -56,4 +56,19 @@ final class NetworkProcessSamplerTests: XCTestCase {
         XCTAssertEqual(ranked.map(\.pid), [4, 2, 1, 3])
         XCTAssertEqual(ranked.first?.totalBytes, 100)
     }
+
+    func testParseReusesCachedNameOnlyWhenIdentityMatches() {
+        let output = """
+        ,bytes_in,bytes_out,
+        Notion Helper.99991,100,50,
+        curl.99992,200,10,
+        """
+        let known: [pid_t: SlidingByteSampler.CachedName] = [
+            99991: .init(identity: "Notion Helper", name: "Notion Helper (Renderer)"),
+            99992: .init(identity: "wget", name: "stale-name"),
+        ]
+        let parsed = NetworkProcessSampler.parse(output, knownNames: known, resolveExecutableName: false)
+        XCTAssertEqual(parsed[99991]?.name, "Notion Helper (Renderer)")
+        XCTAssertEqual(parsed[99992]?.name, "curl")
+    }
 }
