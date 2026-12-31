@@ -20,8 +20,8 @@
   « Upload to App Store Connect » and « Submit for review » of the job « Mac App Store upload » (a skipped step is not a
   success: read its notice), then the version on sale.
 - **Sent to Apple** means that the step « Submit for review » succeeded. A tag without it is not in review, and holds
-  nothing. That is the case of `v1.12.4`, uploaded and never submitted: the next version replaces it in the App
-  Store, with its changes in the notes.
+  nothing. `v1.12.4` is the exception: submitted by hand on
+  2026-12-31, it is followed like any version sent.
 - **A release on GitHub alone**: when nothing since the version on sale is in the App Store build, `whats_new` stays as it
   is in every locale, and the App Store job skips with a notice that says so. The release is then finished
   (`verified`) once the GitHub release is out. The next one tells the App Store everything since the version on sale.
