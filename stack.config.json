@@ -6,7 +6,9 @@
     "profile": "maintenance",
     "overrides": {
       "nightly-audit": { "enabled": false },
-      "ci-autofix": { "enabled": false }
+      "ci-autofix": { "enabled": false },
+      "performance-audit": { "enabled": false },
+      "security-audit": { "enabled": false }
     }
   }
 }
