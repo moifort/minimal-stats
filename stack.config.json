@@ -1,0 +1,14 @@
+{
+  "stacks": ["macos"],
+  "placeholders": { "APP_STORE_ID": "6833477318" },
+  "ops": {
+    "enabled": true,
+    "profile": "maintenance",
+    "overrides": {
+      "nightly-audit": { "enabled": false },
+      "ci-autofix": { "enabled": false },
+      "performance-audit": { "enabled": false },
+      "security-audit": { "enabled": false }
+    }
+  }
+}

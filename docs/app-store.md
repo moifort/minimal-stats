@@ -103,6 +103,11 @@ base64 -i build/app-store/Stats.provisionprofile | gh secret set MAS_PROVISION_P
 gh variable set APP_STORE_UPLOAD --body true
 ```
 
+The same job then sends the listing (`listing.rb`) and submits the build for review (`submit.rb`): it goes on sale
+as soon as Apple accepts it. `ready.rb` keeps a release on GitHub alone when a version is already with Apple, or
+when the `whats_new` of `scripts/app-store/listing.yml` is still the one on sale. To send a release to the App
+Store, rewrite `whats_new` in both locales before the tag.
+
 ## App Store Connect
 
 `scripts/app-store/` holds the same scripts as Dictate's, for
@@ -147,11 +152,7 @@ confirmed there is no VPN (Stats only reads the system's statistics to show
 them), the same text went into the review notes (`review.rb`), and the
 version was resubmitted the same day.
 
-### Left to do, in order
-
-1. For each later version, **push a tag**: the release uploads the build,
-   then `ruby scripts/app-store/submit.rb <version> <build>` submits it for
-   review (the secrets and `APP_STORE_UPLOAD` are set).
+### Left to do
 
 Once the app is live, set `APP_STORE_URL` in `site/main.js` to
 `https://apps.apple.com/app/id6833477318?mt=12`: the site shows the App

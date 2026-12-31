@@ -18,8 +18,9 @@ Always pass `VERSION=x.y.z` — the Makefile defaults to `0.0.0`.
 
 A `v*` tag releases: `.github/workflows/release.yml` tests, builds, signs with
 Developer ID, notarizes, publishes `Stats.dmg` and `Stats.app.zip` on the
-GitHub release, and uploads the Mac App Store build once its secrets exist
-(`docs/app-store.md`). Nothing is built or uploaded by hand.
+GitHub release, and submits the Mac App Store build when `whats_new` was
+rewritten in `scripts/app-store/listing.yml` (`docs/app-store.md`). A scheduled
+task releases every two weeks (`docs/ops/store-release.md`). Nothing is built or uploaded by hand.
 
 1. **Pick the version** with `gh release list`: higher than every release.
 2. **Bump** `CFBundleShortVersionString` and `CFBundleVersion` in
